@@ -10,12 +10,61 @@ Oleh: Farand Febriansyah (5027231084) — Departemen Teknologi Informasi, ITS.
 ---
 
 ## Daftar Isi
+0. [Latar Belakang Metodologi: Kenapa LightGBM, Bayesian Optimization, NJOP, & Harga Penawaran?](#0-latar-belakang-metodologi-kenapa-lightgbm-bayesian-optimization-njop--harga-penawaran)
 1. [Gambaran Besar: Bagaimana Sistem Ini Bekerja?](#1-gambaran-besar-bagaimana-sistem-ini-bekerja)
 2. [Penjelasan Pipeline Tahap demi Tahap (`01`–`08`)](#2-penjelasan-pipeline-tahap-demi-tahap-0108)
 3. [Kenapa Banyak File CSV? (Kamus Lengkap Semua File)](#3-kenapa-banyak-file-csv-kamus-lengkap-semua-file)
 4. [Integrasi Backend (`Model/app`) & Website (`Website/aksara`)](#4-integrasi-backend-modelapp--website-websiteaksara)
 5. [Cara Menjalankan (Setup, Pipeline, Tuning Penuh, Web, Tes)](#5-cara-menjalankan-setup-pipeline-tuning-penuh-web-tes)
 6. [Keputusan Metodologi & Keterbatasan (Untuk Bab 3 & Bab 4)](#6-keputusan-metodologi--keterbatasan-untuk-bab-3--bab-4)
+
+---
+
+## 0. Latar Belakang Metodologi: Kenapa LightGBM, Bayesian Optimization, NJOP, & Harga Penawaran?
+
+Bagian ini merangkum **alasan ilmiah dan praktis** di balik pemilihan metode dan dataset pada Tugas Akhir ini (sangat berguna untuk bahan presentasi bimbingan dan sidang):
+
+### A. Kenapa Memilih Algoritma LightGBM & Apa Hubungannya dengan Dataset Ini?
+Dataset properti Kota Malang pada penelitian ini (`12.799` listing unik dengan 8 fitur: `luas_tanah_m2`, `luas_bangunan_m2`, `jumlah_kamar_tidur`, `jumlah_kamar_mandi`, `njop_bumi_m2`, `njop_bangunan_m2`, `kecamatan`, `kelurahan`) memiliki karakteristik khusus yang sangat cocok ditangani oleh **LightGBM**:
+
+1. **Hubungan Non-Linear & Interaksi Kompleks Antar Fitur:**
+   Harga rumah tidak naik secara garis lurus (linear). Pertambahan luas bangunan 50 m² di pusat kota (`Klojen` atau `Lowokwaru` dengan NJOP tinggi) menghasilkan lonjakan harga yang jauh lebih besar dibandingkan pertambahan luas yang sama di pinggiran kota. LightGBM membangun ratusan pohon keputusan secara bertahap dengan strategi pertumbuhan ***leaf-wise* (*best-first*)**—yaitu membelah cabang daun yang memberikan penurunan error terbesar—sehingga mampu menangkap interaksi non-linear antara ukuran fisik dan lokasi secara tajam (terbukti menurunkan MAPE dari `33,75%` pada Ridge Regression menjadi `26,20%` pada LightGBM).
+2. **Menangani Fitur Kategorikal Ber-Kardinalitas Tinggi Secara *Native* (57 Kelurahan):**
+   Dataset memiliki 5 kecamatan dan **57 kelurahan**. Pada model regresi linear, SVR, atau GBDT konvensional, 57 kelurahan harus diubah dengan *One-Hot Encoding* menjadi 57 kolom biner (`0/1`) terpisah yang membuat matriks fitur bengkak dan renggang (*sparse*). LightGBM memiliki fitur ***native categorical handling*** (`categorical_feature=['kecamatan', 'kelurahan']`) yang otomatis mengurutkan dan mengelompokkan 57 kelurahan berdasarkan nilai gradien target pada setiap belahan pohon (*optimal many-vs-many categorical splitting*), sehingga cukup memakai 1 kolom `kelurahan` dan 1 kolom `kecamatan` hasil *label encoding*.
+3. **Menangani Nilai Kosong (`NaN`) Secara *Native* (Kasus Kelurahan Kotalama):**
+   Pada data referensi NJOP Bapenda, Kelurahan `Kotalama` (Kecamatan Kedungkandang) belum memiliki data NJOP (`njop_bumi_m2` dan `njop_bangunan_m2` bernilai `NaN`). LightGBM tidak error saat menemui `NaN` dan tidak memaksa kita mengarang angka NJOP palsu; algoritma ini otomatis mengalokasikan sampel `NaN` ke cabang kiri atau kanan yang menghasilkan *loss* terkecil.
+4. **Tahan Terhadap Multikolinearitas & Nilai Ekstrem Fitur Input:**
+   Hasil EDA menunjukkan fitur fisik saling berkorelasi kuat (`luas_bangunan_m2`, `luas_tanah_m2`, `jumlah_kamar_mandi`, dan `jumlah_kamar_tidur` memiliki korelasi Spearman `0,68–0,85`), serta terdapat listing rumah kost dengan > 20 kamar. Berbeda dengan regresi linear yang koefisiennya menjadi tidak stabil saat terjadi multikolinearitas, pohon keputusan LightGBM membelah data berdasarkan ambang batas (*threshold*) sehingga kebal terhadap multikolinearitas dan perbedaan satuan (m² vs Rupiah/m² vs jumlah kamar).
+5. **Efisiensi Komputasi Tinggi (GOSS & EFB) dan Terintegrasi dengan TreeSHAP C++:**
+   Melalui mekanisme *Gradient-based One-Side Sampling (GOSS)* dan *Exclusive Feature Bundling (EFB)*, LightGBM sangat cepat dilatih pada puluhan ribu baris data (penting saat menjalankan *5-fold cross-validation* ratusan *trial*). Selain itu, LightGBM mendukung perhitungan **TreeSHAP eksak (`pred_contrib=True`)** langsung di mesin C++-nya dalam waktu < 5 milidetik per prediksi untuk ditampilkan di aplikasi web.
+
+### B. Kenapa Menggunakan Optimasi Hyperparameter Bayesian (Optuna TPE)?
+1. **Sensitivitas Pertumbuhan *Leaf-Wise* pada LightGBM:**
+   Karena LightGBM menumbuhkan pohon secara *leaf-wise*, penggunaan parameter bawaan (*default*: `num_leaves=31`, `max_depth=-1`, `learning_rate=0.1`, `n_estimators=100`) belum tentu sesuai dengan tingkat *noise* data harga properti Kota Malang—bisa terlalu kaku (*underfitting*) atau terlalu menghafal data latih (*overfitting*).
+2. **Kelemahan Grid Search & Random Search pada Ruang Pencarian 8–9 Dimensi:**
+   Penelitian ini mengoptimalkan 8 hyperparameter sekaligus (`learning_rate`, `num_leaves`, `max_depth`, `min_child_samples`, `subsample`, `colsample_bytree`, `reg_alpha`, `reg_lambda`) ditambah jumlah pohon (`n_estimators`) melalui *early stopping* pada *5-fold CV*:
+   - **Grid Search:** Mencoba seluruh kombinasi titik secara kaku; dengan 8 parameter kontinu dan diskrit, jumlah kombinasinya meledak secara eksponensial (*curse of dimensionality*) dan memakan waktu sangat lama.
+   - **Random Search:** Memilih kombinasi parameter secara acak di setiap *trial* tanpa pernah belajar dari *trial* sebelumnya (tidak memiliki memori atas area parameter mana yang bagus).
+3. **Cara Kerja & Keunggulan Bayesian Optimization (Tree-structured Parzen Estimator / TPE):**
+   - Menggunakan pendekatan sekuensial berbasis ***surrogate model*** probabilistik.
+   - Setelah mengevaluasi sejumlah *trial* awal, algoritma **TPE** (di pustaka Optuna) membagi riwayat *trial* menjadi dua distribusi kepadatan peluang:
+     - $l(x)$: distribusi konfigurasi hyperparameter yang menghasilkan error validasi (`rmse_log`) terbaik/terendah.
+     - $g(x)$: distribusi konfigurasi hyperparameter sisanya yang menghasilkan error lebih buruk.
+   - Pada *trial* berikutnya, TPE memilih kandidat hyperparameter yang memaksimalkan *Expected Improvement* melalui rasio $l(x) / g(x)$ (area yang peluang suksesnya tinggi menurut $l(x)$ dan peluang gagalnya rendah menurut $g(x)$).
+   - **Dampaknya:** Pencarian menjadi jauh lebih cerdas dan terarah, berhasil menemukan konfigurasi optimal (`learning_rate=0,0249`, `num_leaves=74`, `max_depth=7`, `min_child_samples=32`, `subsample=0,8447`, `colsample_bytree=0,6558`, `n_estimators=635`) yang meningkatkan $R^2$ dari `0,5691` (Default) menjadi `0,5994` ($R^2$ skala log `0,8687`) dan menurunkan RMSE sebesar `Rp 75,95 juta`.
+
+### C. Kenapa Menggunakan Fitur NJOP per Kelurahan (dan Bagaimana Dipakai di Train/Test)?
+- **Masalah Jika Hanya Memakai Nama Kelurahan:** Jika model hanya diberi label `kelurahan` (0 s.d. 56), model pohon keputusan memperlakukan kelurahan semata-mata sebagai kode kategori tanpa tahu urutan nilai ekonomis lahannya (terutama pada kelurahan yang jumlah sampel rumahnya sedikit).
+- **Peran NJOP (`njop_bumi_m2` & `njop_bangunan_m2`):** NJOP adalah nilai dasar tanah dan bangunan per $\text{m}^2$ yang ditetapkan pemerintah (Bapenda Kota Malang). Dengan menyertakan median `njop_bumi_m2` dan `njop_bangunan_m2` ke dalam **setiap baris `train.csv` dan `test.csv`** sebagai fitur prediktor numerik, model langsung mendapatkan sinyal kuantitatif mengenai daya beli dan kelas ekonomi suatu kelurahan.
+- **Bukti Empiris (Studi Ablasi):** Saat fitur NJOP dicabut (*Tanpa NJOP*), akurasi $R^2$ pada data uji turun dari `0,5994` menjadi `0,5719` dan error RMSE membengkak sebesar `Rp 69,08 juta`.
+
+### D. Kenapa Memprediksi "Harga Penawaran Rumah" (*Asking/Listing Price*), Bukan Harga Transaksi (*Deal Price*)?
+1. **Ketersediaan Data di Indonesia:**
+   Data harga transaksi jual-beli rumah yang sesungguhnya (*deal price* pada akta jual beli Notaris/PPAT atau BPN) bersifat tertutup dan tidak dipublikasikan secara terbuka untuk publik/peneliti. Sebaliknya, data **harga penawaran (*asking/listing price*)** dari portal properti daring (`pinhome.id`) tersedia secara terbuka dalam jumlah besar (`20.663` data mentah $\rightarrow$ `12.799` listing unik) lengkap dengan atribut fisik dan kelurahan di seluruh Kota Malang.
+2. **Kebutuhan Nyata Pengguna di Lapangan:**
+   Baik calon penjual yang hendak memasang iklan rumah, calon pembeli yang sedang mencari rumah, maupun agen properti membutuhkan **patokan harga pembuka (harga pasar penawaran yang wajar)** sebelum proses tawar-menawar dimulai. Selama ini penentuan harga penawaran sering kali subjektif (mengira-ngira sendiri) sehingga berisiko kemahalan (*overpriced*, rumah tidak laku) atau kemurahan (*underpriced*).
+3. **Ketepatan & Kejujuran Metodologis:**
+   Banyak penelitian terdahulu menggunakan data *scraping* situs iklan properti tetapi menyebutnya secara umum sebagai "harga rumah" seolah-olah itu harga transaksi final. Dengan menyebutkan **"Harga Penawaran Rumah"** secara spesifik pada judul, rumusan masalah, dan batasan penelitian, Tugas Akhir ini memiliki validitas ilmiah yang jujur: model memprediksi ekspektasi harga pasar penawaran berdasarkan spesifikasi fisik + lokasi + NJOP, dan disajikan melalui aplikasi web **Aksara** sebagai acuan estimasi awal (bukan pengganti *appraisal* resmi).
 
 ---
 
